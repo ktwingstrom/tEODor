@@ -31,6 +31,11 @@ AUDIO_EXTENSION_MAP = {
     'pcm_s24le':  'wav'
 }
 
+# Audio codecs ffmpeg can write as a raw elementary stream when the file
+# extension equals the codec name. Anything else (e.g. TrueHD, whose raw muxer
+# expects ".thd" rather than ".truehd") must be wrapped in a container instead.
+RAW_MUXABLE_CODECS = {'aac', 'ac3', 'eac3', 'dts', 'mp3', 'flac', 'opus'}
+
 ###############################################################################
 #                           GET INFO                                          #
 ###############################################################################
@@ -55,6 +60,7 @@ def get_info(video_file):
     duration = None
     subtitles_exist = False
     channels = None
+    audio_streams = []
 
     if result.returncode == 0:
         try:
@@ -118,8 +124,16 @@ def get_info(video_file):
     else:
         print(f"##########\nExternal SRT Subtitle File Exists: False\n##########")
 
-    # Return all needed info including channel count
-    return audio_stream_index, audio_codec, bit_rate, duration, subtitles_exist, external_srt_exists, channels
+    # Capture the language tag of the chosen audio stream (for the mux step)
+    audio_language = ''
+    if audio_stream_index is not None:
+        for stream in audio_streams:
+            if stream.get('index') == audio_stream_index:
+                audio_language = stream.get('tags', {}).get('language', '') or ''
+                break
+
+    # Return all needed info including channel count and chosen track language
+    return audio_stream_index, audio_codec, bit_rate, duration, subtitles_exist, external_srt_exists, channels, audio_language
 
 ###############################################################################
 #                           HELPER FUNCTIONS                                  #
@@ -174,17 +188,25 @@ def get_defused_filename(audio_file: str, codec_name: str) -> str:
     ext = get_audio_extension(codec_name)
     return f"{base_name}-DEFUSED-AUDIO.{ext}"
 
-def get_ac3_or_copy(audio_file: str):
+def get_ac3_or_copy(audio_file: str, channels: int | None = None):
     """
     Decide how to encode the defused audio.
+
+    FFmpeg's native AAC encoder only supports up to 6 channels (5.1).
+    Sources with more channels (7.1, Atmos height channels, etc.) must use
+    a codec that supports them -- eac3 handles up to 16 channels natively.
     """
     _, ext = os.path.splitext(audio_file)
     ext = ext.lower()
-    
+
     if ext == '.wav':
         out_codec = 'ac3'
         extra_args = ['-b:a', '384k']
         defused_ext = '.ac3'
+    elif channels is not None and channels > 6:
+        out_codec = 'eac3'
+        extra_args = ['-b:a', '640k']
+        defused_ext = '.eac3'
     else:
         out_codec = 'aac'
         extra_args = ['-b:a', '256k', '-strict', 'experimental']
@@ -751,10 +773,16 @@ def extract_audio(video_file, audio_index, audio_codec, bit_rate, duration, chan
             chosen_codec = 'aac'
             extra_args = ['-b:a', '256k', '-strict', '-2']
             chosen_ext = '.aac'
-        else:
+        elif audio_codec in RAW_MUXABLE_CODECS:
             chosen_ext = f".{audio_codec}"
             chosen_codec = 'copy'
             extra_args = ['-strict', '-2']
+        else:
+            # No usable raw muxer for this extension (e.g. TrueHD) -> wrap the
+            # copied stream in a Matroska audio container so ffmpeg can mux it.
+            chosen_ext = '.mka'
+            chosen_codec = 'copy'
+            extra_args = []
 
     # Compute the final channel count (force at least stereo)
     try:
@@ -1046,7 +1074,7 @@ def transcribe_audio(audio_file, subtitle_file=None, output_transcription=False,
 ###############################################################################
 #                           MUTE AUDIO                                        #
 ###############################################################################
-def mute_audio(audio_only_file, swears):
+def mute_audio(audio_only_file, swears, channels=None):
     """
     Mute the swear words in the given audio file by applying volume=0 filters.
     """
@@ -1062,7 +1090,7 @@ def mute_audio(audio_only_file, swears):
         f"volume=enable='between(t,{expr['start']},{expr['end']}):volume=0'"
         for expr in filter_expressions
     )
-    out_codec, extra_args, defused_ext = get_ac3_or_copy(audio_only_file)
+    out_codec, extra_args, defused_ext = get_ac3_or_copy(audio_only_file, channels)
     base_name, _ = os.path.splitext(audio_only_file)
     defused_audio_file = f"{base_name}-DEFUSED-AUDIO{defused_ext}"
 
@@ -1217,7 +1245,7 @@ def main():
             continue
 
         # Get audio info including channel count
-        audio_index, audio_codec, bit_rate, duration, subtitles_exist, external_srt_exists, channels = get_info(video_file)
+        audio_index, audio_codec, bit_rate, duration, subtitles_exist, external_srt_exists, channels, audio_lang = get_info(video_file)
 
         # Get subtitle file path (if available)
         subtitle_file = None
@@ -1255,7 +1283,8 @@ def main():
         swears = transcribe_audio(wav, subtitle_file=enhance_subtitle_file, output_transcription=output_transcription, model_name=args.model, batch_size=args.batch_size, patterns=patterns)
 
         # Remove the wav file as we don't need it anymore
-        os.remove(wav)
+        if os.path.exists(wav):
+            os.remove(wav)
 
         if not swears:
             print("##########\nNo profanity found in audio. Exiting.\n##########")
@@ -1263,23 +1292,31 @@ def main():
             continue
 
         # Mute the swear words in the original extracted audio file
-        defused_audio_file = mute_audio(audio_only_file, swears)
+        defused_audio_file = mute_audio(audio_only_file, swears, channels)
 
         # Combine the defused audio with the original video
         clean_video_file = os.path.join(directory, f"{base_name}-CLEAN{extension}")
-        print("##########\nAdding edited audio as a second audio stream...\n##########")
+        print("##########\nAdding edited audio as the default (first) audio stream, keeping all original tracks...\n##########")
 
+        # Mux order: defused audio FIRST (so it's the player default), then
+        # ALL original audio tracks preserved (e.g. ita/eng multi-audio files
+        # keep their plain English track alongside the filtered one).
+        # Audio is stream-copied, not re-encoded.
+        defused_lang = (audio_lang or 'eng').lower()
         cmd = [
             'ffmpeg',
             '-loglevel', 'warning', '-stats',
             '-i', video_file,
             '-i', defused_audio_file,
-            '-c:v', 'copy',
             '-map', '0:v:0',
-            '-map', '0:a:0',
             '-map', '1:a:0',
-            '-metadata:s:a:1', 'language=eng',
-            '-metadata:s:a:1', 'title=Defused (CLEAN) Track',
+            '-map', '0:a',
+            '-c:v', 'copy',
+            '-c:a', 'copy',
+            '-metadata:s:a:0', f'language={defused_lang}',
+            '-metadata:s:a:0', 'title=Defused (CLEAN) Track',
+            '-disposition:a', '0',
+            '-disposition:a:0', 'default',
             clean_video_file
         ]
         subprocess.run(cmd)
