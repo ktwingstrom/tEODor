@@ -166,6 +166,103 @@ def get_audio_streams(video_file):
             print("Error: Failed to parse audio stream list JSON.")
     return streams
 
+
+###############################################################################
+#                       ORIGINAL-LANGUAGE LOOKUP                              #
+###############################################################################
+# The mux step needs to know whether the show/movie was originally English: an
+# English-origin title should default to its English track even when the release
+# lists a dub first, while a foreign-language title keeps whatever the source
+# marked default. Sonarr/Radarr already hold that metadata. Connection details
+# come from the environment, falling back to the tEODor pipeline config; when
+# neither is available the lookup is skipped and the source default is kept.
+ARR_CONFIG_PATH = os.path.join(os.path.expanduser('~'), 'scripts',
+                               'tEODor_local_pipeline', 'config.py')
+ARR_PATH_MAP = {'/data/': '/srv/plex-storage/'}
+
+
+def _arr_settings():
+    """Return the Sonarr/Radarr URLs and API keys as a dict."""
+    settings = {
+        'SONARR_URL': os.environ.get('SONARR_URL', ''),
+        'SONARR_API_KEY': os.environ.get('SONARR_API_KEY', ''),
+        'RADARR_URL': os.environ.get('RADARR_URL', ''),
+        'RADARR_API_KEY': os.environ.get('RADARR_API_KEY', ''),
+    }
+    if settings['SONARR_URL'] and settings['RADARR_URL']:
+        return settings
+    if os.path.isfile(ARR_CONFIG_PATH):
+        try:
+            # config.py resolves BASE_DIR from __file__, so supply it.
+            namespace = {'__file__': ARR_CONFIG_PATH, '__name__': 'teodor_arr_config'}
+            with open(ARR_CONFIG_PATH) as handle:
+                exec(compile(handle.read(), ARR_CONFIG_PATH, 'exec'), namespace)
+            for key in list(settings):
+                if not settings[key]:
+                    settings[key] = str(namespace.get(key, '') or '')
+        except Exception as exc:
+            print(f"Could not read Sonarr/Radarr settings from {ARR_CONFIG_PATH}: {exc}")
+    return settings
+
+
+def _translate_arr_path(path):
+    """Map a Sonarr/Radarr library path onto this host's mount point."""
+    for source, target in ARR_PATH_MAP.items():
+        if path.startswith(source):
+            return target + path[len(source):]
+    return path
+
+
+def _fetch_arr_records(url, api_key, endpoint):
+    if not url or not api_key:
+        return []
+    try:
+        import requests
+        response = requests.get(
+            f"{url.rstrip('/')}/api/v3/{endpoint}",
+            headers={'X-Api-Key': api_key},
+            timeout=15,
+        )
+        response.raise_for_status()
+        return response.json()
+    except Exception as exc:
+        print(f"Could not query {endpoint} at {url}: {exc}")
+        return []
+
+
+def is_english_original(video_file):
+    """True/False if Sonarr or Radarr knows the title, None when undetermined.
+
+    Only the English/not-English question is asked, so no language-code table is
+    needed -- the comparison is against Sonarr/Radarr's own language name.
+    """
+    settings = _arr_settings()
+    target = os.path.abspath(video_file)
+
+    candidates = []
+    if '/plex/tv/' in target:
+        candidates.append((settings['SONARR_URL'], settings['SONARR_API_KEY'], 'series'))
+    elif '/plex/movies/' in target:
+        candidates.append((settings['RADARR_URL'], settings['RADARR_API_KEY'], 'movie'))
+    else:
+        candidates.append((settings['SONARR_URL'], settings['SONARR_API_KEY'], 'series'))
+        candidates.append((settings['RADARR_URL'], settings['RADARR_API_KEY'], 'movie'))
+
+    for url, api_key, endpoint in candidates:
+        for record in _fetch_arr_records(url, api_key, endpoint):
+            record_path = record.get('path')
+            if not record_path:
+                continue
+            prefix = _translate_arr_path(record_path).rstrip('/') + '/'
+            if target.startswith(prefix):
+                language = (record.get('originalLanguage') or {}).get('name') or ''
+                print(f"##########\nMatched {endpoint}: {record.get('title')} "
+                      f"(original language: {language or 'unknown'})\n##########")
+                return language.strip().lower() == 'english'
+    print("##########\nNo Sonarr/Radarr match for this file - "
+          "keeping the source's own default track\n##########")
+    return None
+
 ###############################################################################
 #                           HELPER FUNCTIONS                                  #
 ###############################################################################
@@ -1382,15 +1479,37 @@ def main():
 
         disposition_args = []
         if source_audio:
-            default_pos = anchor
+            # Output ordinals: originals up to the anchor keep their position,
+            # the defused track takes anchor+1, and originals after it shift by
+            # one -- matching the -map order above.
+            def output_ordinal(i):
+                return i if i <= anchor else i + 1
+
+            # Default track: an English-origin title always defaults to its
+            # English track (the release may list a dub first); a title whose
+            # original language is not English keeps whatever the source marked
+            # default. Falls back to the source's default, then the anchor.
+            english_original = is_english_original(video_file)
+            source_default = None
             for i, stream in enumerate(source_audio):
                 if stream['default']:
-                    default_pos = i
+                    source_default = i
                     break
-            disposition_args = [
-                '-disposition:a:%d' % defused_pos, '-default',
-                '-disposition:a:%d' % default_pos, '+default',
-            ]
+            if english_original and any(s['language'] == 'eng' for s in source_audio):
+                default_pos = anchor
+            elif source_default is not None:
+                default_pos = source_default
+            else:
+                default_pos = anchor
+
+            # Set the flag explicitly on every track so an override clears a
+            # stale default on a dubbed track instead of leaving two defaults.
+            for i in range(len(source_audio)):
+                disposition_args += [
+                    '-disposition:a:%d' % output_ordinal(i),
+                    '+default' if i == default_pos else '-default',
+                ]
+            disposition_args += ['-disposition:a:%d' % defused_pos, '-default']
 
         cmd = [
             'ffmpeg',
