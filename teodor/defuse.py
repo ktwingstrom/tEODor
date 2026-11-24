@@ -219,30 +219,43 @@ def get_defused_filename(audio_file: str, codec_name: str) -> str:
     ext = get_audio_extension(codec_name)
     return f"{base_name}-DEFUSED-AUDIO.{ext}"
 
-def get_ac3_or_copy(audio_file: str, channels: int | None = None):
+# Floor bitrates for the defused track, by channel count. The defused track is
+# always a re-encode (muting rewrites samples, so the stream cannot be copied),
+# so it is encoded as EAC3 at the source's own bitrate with a floor, instead of
+# the old flat AAC 256k that landed far below a 640k+ surround source.
+DEFUSED_BITRATE_FLOOR_STEREO = 256_000
+DEFUSED_BITRATE_FLOOR_SURROUND = 1_024_000
+
+
+def get_defused_encode(audio_file: str, channels: int | None = None,
+                       source_bitrate: int | str | None = None):
     """
     Decide how to encode the defused audio.
 
-    FFmpeg's native AAC encoder only supports up to 6 channels (5.1).
-    Sources with more channels (7.1, Atmos height channels, etc.) must use
-    a codec that supports them -- eac3 handles up to 16 channels natively.
+    Returns (codec, extra_args, extension). EAC3 is used because it carries
+    any channel count the source can (AAC tops out at 6 channels) and matches
+    the codec family of most TV/movie audio. The bitrate is the source's own,
+    never lower than the channel-count floor, so the filtered track does not
+    step down from the original.
     """
-    _, ext = os.path.splitext(audio_file)
-    ext = ext.lower()
+    floor = DEFUSED_BITRATE_FLOOR_STEREO
+    if channels is not None:
+        try:
+            if int(channels) > 2:
+                floor = DEFUSED_BITRATE_FLOOR_SURROUND
+        except (TypeError, ValueError):
+            pass
 
-    if ext == '.wav':
-        out_codec = 'ac3'
-        extra_args = ['-b:a', '384k']
-        defused_ext = '.ac3'
-    elif channels is not None and channels > 6:
-        out_codec = 'eac3'
-        extra_args = ['-b:a', '640k']
-        defused_ext = '.eac3'
-    else:
-        out_codec = 'aac'
-        extra_args = ['-b:a', '256k', '-strict', 'experimental']
-        defused_ext = '.m4a'
-    return out_codec, extra_args, defused_ext
+    target = floor
+    if source_bitrate is not None:
+        try:
+            src_bitrate = int(source_bitrate)
+        except (TypeError, ValueError):
+            src_bitrate = 0
+        if src_bitrate > target:
+            target = src_bitrate
+
+    return 'eac3', ['-b:a', str(target)], '.eac3'
 
 ###############################################################################
 #                           SUBTITLE FUNCTIONS                                #
@@ -769,9 +782,12 @@ def extract_audio(video_file, audio_index, audio_codec, bit_rate, duration, chan
     # Lookup table for specific codec settings
     codec_map = {
         'dts': {
+            # Decode to PCM at the source's own sample rate. This file feeds
+            # the defused track, so the old forced 16 kHz downsample threw away
+            # most of the audio's bandwidth before anything was even muted.
             'ext': '.wav',
             'ffmpeg_codec': 'pcm_s16le',
-            'extra_args': ['-ar', '16000']  # Removed forced mono setting
+            'extra_args': []
         },
         'aac': {
             'ext': '.aac',
@@ -1105,7 +1121,7 @@ def transcribe_audio(audio_file, subtitle_file=None, output_transcription=False,
 ###############################################################################
 #                           MUTE AUDIO                                        #
 ###############################################################################
-def mute_audio(audio_only_file, swears, channels=None):
+def mute_audio(audio_only_file, swears, channels=None, source_bitrate=None):
     """
     Mute the swear words in the given audio file by applying volume=0 filters.
     """
@@ -1121,7 +1137,8 @@ def mute_audio(audio_only_file, swears, channels=None):
         f"volume=enable='between(t,{expr['start']},{expr['end']}):volume=0'"
         for expr in filter_expressions
     )
-    out_codec, extra_args, defused_ext = get_ac3_or_copy(audio_only_file, channels)
+    out_codec, extra_args, defused_ext = get_defused_encode(
+        audio_only_file, channels, source_bitrate)
     base_name, _ = os.path.splitext(audio_only_file)
     defused_audio_file = f"{base_name}-DEFUSED-AUDIO{defused_ext}"
 
@@ -1323,7 +1340,7 @@ def main():
             continue
 
         # Mute the swear words in the original extracted audio file
-        defused_audio_file = mute_audio(audio_only_file, swears, channels)
+        defused_audio_file = mute_audio(audio_only_file, swears, channels, bit_rate)
 
         # Combine the defused audio with the original video
         clean_video_file = os.path.join(directory, f"{base_name}-CLEAN{extension}")
