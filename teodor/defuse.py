@@ -135,6 +135,37 @@ def get_info(video_file):
     # Return all needed info including channel count and chosen track language
     return audio_stream_index, audio_codec, bit_rate, duration, subtitles_exist, external_srt_exists, channels, audio_language
 
+
+def get_audio_streams(video_file):
+    """Return the source's audio streams in file order.
+
+    Each entry is a dict: {'index': int, 'language': str (lowercased, '' when
+    untagged), 'default': bool}. The mux step uses this to insert the defused
+    track directly after the first English track and to leave the source's own
+    default flag on an original track instead of on the defused one.
+    """
+    cmd = [
+        'ffprobe',
+        '-v', 'error',
+        '-select_streams', 'a',
+        '-show_entries', 'stream=index:stream_tags=language:stream_disposition=default',
+        '-of', 'json',
+        video_file
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    streams = []
+    if result.returncode == 0:
+        try:
+            for stream in json.loads(result.stdout).get('streams', []):
+                streams.append({
+                    'index': stream.get('index'),
+                    'language': (stream.get('tags', {}).get('language') or '').lower(),
+                    'default': bool(stream.get('disposition', {}).get('default')),
+                })
+        except json.JSONDecodeError:
+            print("Error: Failed to parse audio stream list JSON.")
+    return streams
+
 ###############################################################################
 #                           HELPER FUNCTIONS                                  #
 ###############################################################################
@@ -1296,27 +1327,65 @@ def main():
 
         # Combine the defused audio with the original video
         clean_video_file = os.path.join(directory, f"{base_name}-CLEAN{extension}")
-        print("##########\nAdding edited audio as the default (first) audio stream, keeping all original tracks...\n##########")
+        print("##########\nAdding edited audio after the first English track, keeping every original track and the source's default track...\n##########")
 
-        # Mux order: defused audio FIRST (so it's the player default), then
-        # ALL original audio tracks preserved (e.g. ita/eng multi-audio files
-        # keep their plain English track alongside the filtered one).
+        # Mux order: every original audio track in source order, with the
+        # defused track inserted directly AFTER the first English track (or
+        # after the track it was made from when the file has no English track).
+        # The defused track is never the player default: the source's own
+        # default track keeps the flag, falling back to the first English
+        # track (then the first track) when the source marked none.
         # Audio is stream-copied, not re-encoded.
         defused_lang = (audio_lang or 'eng').lower()
+        source_audio = get_audio_streams(video_file)
+
+        anchor = None
+        for i, stream in enumerate(source_audio):
+            if stream['language'] == 'eng':
+                anchor = i
+                break
+        if anchor is None:
+            for i, stream in enumerate(source_audio):
+                if stream['index'] == audio_index:
+                    anchor = i
+                    break
+        if anchor is None:
+            anchor = 0
+
+        map_args = ['-map', '0:v:0']
+        for i, stream in enumerate(source_audio):
+            map_args += ['-map', f"0:{stream['index']}"]
+            if i == anchor:
+                map_args += ['-map', '1:a:0']
+        if not source_audio:
+            map_args += ['-map', '1:a:0']
+
+        # Output ordinal of the defused audio track (video occupies stream 0).
+        defused_pos = anchor + 1
+
+        disposition_args = []
+        if source_audio:
+            default_pos = anchor
+            for i, stream in enumerate(source_audio):
+                if stream['default']:
+                    default_pos = i
+                    break
+            disposition_args = [
+                '-disposition:a:%d' % defused_pos, '-default',
+                '-disposition:a:%d' % default_pos, '+default',
+            ]
+
         cmd = [
             'ffmpeg',
             '-loglevel', 'warning', '-stats',
             '-i', video_file,
             '-i', defused_audio_file,
-            '-map', '0:v:0',
-            '-map', '1:a:0',
-            '-map', '0:a',
+        ] + map_args + [
             '-c:v', 'copy',
             '-c:a', 'copy',
-            '-metadata:s:a:0', f'language={defused_lang}',
-            '-metadata:s:a:0', 'title=Defused (CLEAN) Track',
-            '-disposition:a', '0',
-            '-disposition:a:0', 'default',
+            '-metadata:s:a:%d' % defused_pos, f'language={defused_lang}',
+            '-metadata:s:a:%d' % defused_pos, 'title=Defused (CLEAN) Track',
+        ] + disposition_args + [
             clean_video_file
         ]
         subprocess.run(cmd)
