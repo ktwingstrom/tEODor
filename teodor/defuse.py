@@ -266,6 +266,27 @@ def is_english_original(video_file):
 ###############################################################################
 #                           HELPER FUNCTIONS                                  #
 ###############################################################################
+_EPISODE_RE = re.compile(r'[Ss](\d{1,3})[\s._-]*[Ee](\d{1,4})')
+_ALT_EPISODE_RE = re.compile(r'(?:^|[\s._-])(\d{1,3})x(\d{1,4})(?:[\s._-]|$)')
+
+
+def episode_sort_key(filename):
+    """
+    Sort key ordering files by season/episode number when the name carries one
+    (S01E02, 1x02), falling back to plain filename order otherwise.
+
+    Plain lexicographic order is wrong for a folder with mixed release naming:
+    'The Traitors (2022) S04E04' sorts before 'The.Traitors.UK.S04E01' because a
+    space sorts before a dot, so E04-E06 would be processed before E01-E03.
+    Sorting on the episode number keeps a directory run in broadcast order.
+    """
+    base = os.path.splitext(filename)[0]
+    match = _EPISODE_RE.search(base) or _ALT_EPISODE_RE.search(base)
+    if match:
+        return (0, int(match.group(1)), int(match.group(2)), base)
+    return (1, 0, 0, base)
+
+
 def mask_for_log(word):
     """Mask profanity for log output (e.g., 'fucking' -> 'f**king')."""
     return re.sub(r'(?i)uck', '**', word)
@@ -1355,9 +1376,10 @@ def main():
         item = os.path.abspath(item)
         if os.path.isdir(item):
             found = sorted(
-                f for f in os.listdir(item)
-                if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS
-                and '-CLEAN' not in f
+                (f for f in os.listdir(item)
+                 if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS
+                 and '-CLEAN' not in f),
+                key=episode_sort_key,
             )
             if not found:
                 print(f"##########\nNo video files found in directory: {item}\n##########")
