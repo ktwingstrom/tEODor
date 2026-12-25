@@ -12,6 +12,8 @@ from teodor.defuse import (
     VIDEO_EXTENSIONS,
     DEFAULT_MODEL,
 )
+from teodor.clean import (clean_segments, summarize, show_name_for,
+                          DEFAULT_MODEL as CLEAN_MODEL)
 
 
 def seconds_to_srt_time(seconds):
@@ -156,7 +158,8 @@ def transcribe_to_segments(video_file, model_name=None, batch_size=6):
     return segments
 
 
-def process_file(video_file, model_name, batch_size, sync_check):
+def process_file(video_file, model_name, batch_size, sync_check,
+                 clean=False, clean_model=None, clean_reasoning=None):
     base, _ = os.path.splitext(video_file)
     srt_out = base + ".srt"
 
@@ -178,6 +181,18 @@ def process_file(video_file, model_name, batch_size, sync_check):
         return
 
     segments = reflow_segments(segments)
+
+    if clean:
+        print("##########\nRunning LLM cleanup pass over the transcription...\n##########")
+        segments, result = clean_segments(
+            segments,
+            log_path=base + ".clean-log.jsonl",
+            model=clean_model or CLEAN_MODEL,
+            reasoning=clean_reasoning,
+            show=show_name_for(video_file),
+        )
+        print("##########\n" + summarize(result) + "\n##########")
+
     write_srt(segments, srt_out)
 
 
@@ -193,6 +208,13 @@ def main():
                         help='Batch size for GPU inference (0 to disable, default: 6)')
     parser.add_argument('--no-sync-check', action='store_true',
                         help='Skip ffsubsync sync verification for existing SRT files')
+    parser.add_argument('--no-clean', action='store_true',
+                        help='Skip the LLM cleanup pass (it runs by default)')
+    parser.add_argument('--clean-model', type=str, default=None,
+                        help=f'Model for the cleanup pass (default: {CLEAN_MODEL})')
+    parser.add_argument('--clean-reasoning', type=str, default=None,
+                        help='Reasoning effort for the cleanup pass '
+                             '(default: the model\'s own default)')
     args = parser.parse_args()
 
     # Expand directories to video files
@@ -219,4 +241,7 @@ def main():
         if not os.path.isfile(video_file):
             print(f"##########\nFile not found: {video_file}\n##########")
             continue
-        process_file(video_file, args.model, args.batch_size, sync_check)
+        process_file(video_file, args.model, args.batch_size, sync_check,
+                     clean=not args.no_clean,
+                     clean_model=args.clean_model,
+                     clean_reasoning=args.clean_reasoning)

@@ -11,6 +11,9 @@ import re
 from faster_whisper import WhisperModel, BatchedInferencePipeline
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
+from teodor.clean import (clean_srt, summarize, show_name_for,
+                          DEFAULT_MODEL as CLEAN_MODEL)
+
 # Map out common extensions to their codec. Used in multiple functions
 VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.avi', '.m4v', '.mov', '.wmv', '.flv', '.webm', '.ts', '.mpg', '.mpeg'}
 
@@ -1336,6 +1339,8 @@ def mask_subtitle_file(input_subtitle_file, output_subtitle_file, patterns=None)
 def remove_int_files(*file_paths):
     print("##########\nRemoving intermediate files...\n##########")
     for file_path in file_paths:
+        if not file_path:          # callers pass optional paths (e.g. a
+            continue               # cleaned-subtitle copy that may not exist)
         if os.path.exists(file_path):
             os.remove(file_path)
             print(f"##########\nDeleted: {file_path}\n##########")
@@ -1366,6 +1371,14 @@ def main():
                         help='Batch size for parallel GPU inference (0 to disable, default: 6)')
     parser.add_argument('--swears', nargs='*', default=[],
                         help='Additional profanity words to mute (e.g. --swears shit damn)')
+    parser.add_argument('--no-clean', action='store_true',
+                        help='Skip the LLM cleanup pass over the subtitles '
+                             '(it runs by default, before detection)')
+    parser.add_argument('--clean-model', type=str, default=None,
+                        help=f'Model for the cleanup pass (default: {CLEAN_MODEL})')
+    parser.add_argument('--clean-reasoning', type=str, default=None,
+                        help="Reasoning effort for the cleanup pass "
+                             "(default: the model's own default)")
     args = parser.parse_args()
 
     patterns = PROFANITY_PATTERNS + [word_to_pattern(w) for w in args.swears]
@@ -1433,6 +1446,36 @@ def main():
             print("##########\nNo subtitles available. Skipping (--subtitle-only mode).\n##########")
             continue
 
+        # LLM cleanup pass over the subtitle text, BEFORE detection.
+        #
+        # Order matters: the SRT text is what points detection at the windows
+        # worth re-analysing acoustically, so a correction that restores a
+        # mangled swear ("ducking" -> "fucking") is the difference between a
+        # mute and a missed mute. Timestamps are untouched, and the cleaned
+        # copy feeds both detection and the -CLEAN.srt output below.
+        cleaned_subtitle_file = None
+        if not args.no_clean and subtitle_file and os.path.exists(subtitle_file):
+            cleaned_subtitle_file = os.path.join(directory, f"{base_name}_cleaned.srt")
+            print("##########\nRunning LLM cleanup pass over the subtitles before detection...\n##########")
+            try:
+                result = clean_srt(
+                    subtitle_file,
+                    out_path=cleaned_subtitle_file,
+                    log_path=os.path.join(directory, f"{base_name}.clean-log.jsonl"),
+                    model=args.clean_model or CLEAN_MODEL,
+                    reasoning=(None if not args.clean_reasoning
+                               else ({"enabled": False}
+                                     if args.clean_reasoning.lower() == "off"
+                                     else {"effort": args.clean_reasoning})),
+                    show=show_name_for(video_file),
+                )
+                print("##########\n" + summarize(result) + "\n##########")
+                subtitle_file = cleaned_subtitle_file
+            except Exception as e:
+                print(f"##########\nCleanup pass failed ({e}) — continuing with the "
+                      f"original subtitles\n##########")
+                cleaned_subtitle_file = None
+
         # Run subtitle sync check if enabled and we have a subtitle file
         if subtitle_file and sync_check and not ignore_subtitles:
             subtitle_file = check_subtitle_sync(video_file, subtitle_file)
@@ -1455,7 +1498,7 @@ def main():
 
         if not swears:
             print("##########\nNo profanity found in audio. Exiting.\n##########")
-            remove_int_files(audio_only_file)
+            remove_int_files(audio_only_file, cleaned_subtitle_file)
             continue
 
         # Mute the swear words in the original extracted audio file
@@ -1561,13 +1604,13 @@ def main():
 
             if preserve_original:
                 print("##########\nPreserving original file as requested.\n##########")
-                remove_int_files(defused_audio_file, audio_only_file, extracted_subtitle_file)
+                remove_int_files(defused_audio_file, audio_only_file, extracted_subtitle_file, cleaned_subtitle_file)
             else:
-                remove_int_files(defused_audio_file, audio_only_file, video_file, extracted_subtitle_file)
+                remove_int_files(defused_audio_file, audio_only_file, video_file, extracted_subtitle_file, cleaned_subtitle_file)
         else:
             print(f"##########\nFailed to create clean file: {clean_video_file}. Keeping original.\n##########")
             extracted_subtitle_file = os.path.join(directory, f"{base_name}_subtitles.srt")
-            remove_int_files(defused_audio_file, audio_only_file, extracted_subtitle_file)
+            remove_int_files(defused_audio_file, audio_only_file, extracted_subtitle_file, cleaned_subtitle_file)
 
 if __name__ == "__main__":
     main()
